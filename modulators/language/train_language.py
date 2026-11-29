@@ -575,6 +575,22 @@ def main():
     indisp_objective = os.getenv("INDISP_OBJECTIVE", indisp_cfg.get("objective", "dispensability"))
     indisp_margin = float(os.getenv("INDISP_MARGIN", indisp_cfg.get("margin", 0.5)))
 
+    # ── Heartbeat coverage note (issue #204) ─────────────────────────────────
+    # report_heartbeat() is called per gradient-training step in both manual
+    # and auto mode. It is NOT called during:
+    #   - model loading / download
+    #   - evaluation-only loops (compute_language_metrics_stream)
+    #   - inject_ecm_from_trial / ablation probes / artifact upload
+    # Phase durations have not been measured. Whether the watchdog fires depends
+    # on how long each phase takes relative to the configured timeout:
+    #   production defaults: HEARTBEAT_TIMEOUT_SECONDS=3600, HEARTBEAT_STARTUP_GRACE_SECONDS=300
+    #   local/test example:  HEARTBEAT_TIMEOUT_SECONDS=60,   HEARTBEAT_STARTUP_GRACE_SECONDS=30
+    # Long model downloads, large-dataset evals, or slow uploads can trigger a
+    # false failure under any timeout if they exceed it.
+    # TODO: replace per-step calls with a background timer thread in the SDK
+    # (ModulatorClient.start_heartbeat_thread / stop_heartbeat_thread) so that
+    # all phases are covered without adding per-step network latency.
+    # ─────────────────────────────────────────────────────────────────────────
     phase("Modulation job")
     print(f"  {DIM}Job ID:    {job_id}{RESET}")
     print(f"  {DIM}Mode:      {mode} | Variant: {variant} | Steps: {steps}{RESET}")
@@ -760,6 +776,13 @@ def main():
                     args.model_template_id,
                     report,
                     step=step_idx + 1,
+                )
+
+                # heartbeat — keep the platform watchdog from declaring this job dead
+                mc.report_heartbeat(
+                    job_id,
+                    step=step_idx + 1,
+                    phase="training",
                 )
 
             _set_memory_efficient_training(model, enable=False, memory_efficient=args.memory_efficient)
@@ -1047,6 +1070,13 @@ def main():
                         args.model_template_id,
                         report,
                         step=step_idx + 1,
+                    )
+
+                    # heartbeat — keep the platform watchdog from declaring this job dead
+                    mc.report_heartbeat(
+                        job_id,
+                        step=step_idx + 1,
+                        phase="training",
                     )
 
                 _set_memory_efficient_training(model_trial, enable=False, memory_efficient=args.memory_efficient)
