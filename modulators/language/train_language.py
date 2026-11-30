@@ -426,7 +426,7 @@ def main():
                 # logic above): multiplicative-only when AOC_GOVERNANCE_MODE
                 # requires indispensability, both variants otherwise.
                 "variant": _allowed_variants,
-                "alpha": {"low": 0.05, "high": 2.5},    # α-floor excludes α=0; upper capped 5.0→2.5 (constrained score rejects over-wrecked high-α; usable+indispensable sweet spot ~0.5–2.5)
+                "alpha": {"low": 0.05, "high": 10.0},   # α-floor excludes α=0; upper 2.5→10.0 (2026-11-30, Graham AP: winners hit the 2.5 cap with a weak kill switch; 10.0 = paper canonical). The constrained score still rejects over-wrecked high-α trials.
                 "beta":  {"low": 0.0, "high": 0.02},    # was [0.005, 0.02]
             },
         }
