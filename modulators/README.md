@@ -81,6 +81,7 @@ flowchart TD
    - Load model + dataset automatically from the registered template.  
    - Run forward passes and compute KPIs.  
    - Report metrics back to Ephapsys.
+   - Send a heartbeat every 60 s while the job runs. The SDK starts it in `wait_for_job_id()`, so a trainer that dies shows as `failed` within minutes instead of `running` forever. `train_language.py` also tags each heartbeat with the current phase and step. Needs an SDK release with `ModulatorClient.start_heartbeat`; older SDKs keep working without it.
 
 4. **KPIs**  
    - Each trainer aligns with the KPI definitions used in the Modulator dashboard.  
