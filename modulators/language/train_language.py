@@ -195,6 +195,112 @@ def inspect_lambda(model, label="Λ"):
     print(f"[WARN] No ephaptic Λ found in model during {label} inspection.")
     return None
 
+OPTIMIZER_CHOICES = ("auto", "adamw8bit", "adamw")
+
+
+def bitsandbytes_available():
+    """True when bitsandbytes imports and a CUDA GPU is present (its 8-bit optimizers need one)."""
+    try:
+        import torch
+        import bitsandbytes  # noqa: F401
+    except Exception:
+        return False
+    return torch.cuda.is_available()
+
+
+def resolve_optimizer(choice, memory_efficient, bnb_available=None):
+    """Pick the optimizer for this run: returns ("adamw8bit" | "adamw", reason).
+
+    auto      → 8-bit AdamW when MEMORY_EFFICIENT is on and bitsandbytes works, else AdamW.
+    adamw8bit → 8-bit AdamW, or an error when bitsandbytes is unavailable (no silent fallback).
+    adamw     → torch AdamW.
+    """
+    choice = (choice or "auto").strip().lower()
+    if choice not in OPTIMIZER_CHOICES:
+        raise ValueError(f"OPTIMIZER must be one of {', '.join(OPTIMIZER_CHOICES)}; got {choice!r}")
+    if choice == "adamw":
+        return "adamw", "requested"
+    if bnb_available is None:
+        bnb_available = bitsandbytes_available()
+    if choice == "adamw8bit":
+        if not bnb_available:
+            raise RuntimeError(
+                "OPTIMIZER=adamw8bit needs bitsandbytes and a CUDA GPU. "
+                "Install with: pip install bitsandbytes (or use OPTIMIZER=auto to fall back to AdamW)"
+            )
+        return "adamw8bit", "requested"
+    if not memory_efficient:
+        return "adamw", "MEMORY_EFFICIENT is off"
+    if bnb_available:
+        return "adamw8bit", "MEMORY_EFFICIENT"
+    return "adamw", "bitsandbytes or CUDA unavailable, falling back"
+
+
+def make_optimizer(params, lr, kind):
+    """Build the optimizer chosen by resolve_optimizer()."""
+    import torch
+    if kind == "adamw8bit":
+        import bitsandbytes as bnb
+        return bnb.optim.AdamW8bit(params, lr=lr)
+    return torch.optim.AdamW(params, lr=lr)
+
+
+def release_training_state(model, optimizer):
+    """Drop gradients and optimizer state once training ends.
+
+    For a 9B model in bf16 that is about 18 GB of gradients plus 18 GB of 8-bit
+    Adam state (36 GB of fp32-precision state with plain AdamW); keeping them
+    through the held-out eval, ablation probe and save only raises the peak.
+    """
+    import torch
+    if optimizer is not None:
+        optimizer.zero_grad(set_to_none=True)
+        optimizer.state.clear()
+    for p in model.parameters():
+        p.grad = None
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def enable_gradient_checkpointing(model):
+    """Turn on gradient checkpointing and turn off the KV cache (also on nested text configs).
+
+    use_reentrant=False works when inputs don't require grad (FREEZE_BASE) and
+    replays the ECM forward hooks on recompute.
+    """
+    try:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    except TypeError:  # older transformers without gradient_checkpointing_kwargs
+        model.gradient_checkpointing_enable()
+    _set_use_cache(model, False)
+
+
+def disable_gradient_checkpointing(model):
+    model.gradient_checkpointing_disable()
+    _set_use_cache(model, True)
+
+
+def _set_use_cache(model, value):
+    cfg = getattr(model, "config", None)
+    for c in (cfg, getattr(cfg, "text_config", None)):
+        if c is not None and hasattr(c, "use_cache"):
+            c.use_cache = value
+
+
+def log_gpu_memory(label):
+    """Print current and peak CUDA memory (no-op without a GPU)."""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return
+        gib = 1024 ** 3
+        print(f"  {DIM}[GPU] {label}: allocated={torch.cuda.memory_allocated() / gib:.1f} GiB "
+              f"peak={torch.cuda.max_memory_allocated() / gib:.1f} GiB "
+              f"reserved={torch.cuda.memory_reserved() / gib:.1f} GiB{RESET}")
+    except Exception:
+        pass
+
+
 def stop_heartbeat():
     """Stop the SDK's background heartbeat for this run. No-op on SDKs without heartbeats."""
     stopper = getattr(_HEARTBEAT_CLIENT[0], "stop_heartbeat", None)
@@ -223,18 +329,6 @@ def _main():
         AutoModelForCausalLM,
     )
 
-    def _make_optimizer(params, lr, memory_efficient):
-        if memory_efficient:
-            try:
-                import bitsandbytes as bnb
-            except ImportError as e:
-                raise RuntimeError(
-                    "--memory-efficient requires bitsandbytes. "
-                    "Install with: pip install bitsandbytes"
-                ) from e
-            return bnb.optim.AdamW8bit(params, lr=lr)
-        return torch.optim.AdamW(params, lr=lr)
-
     def _trainable_ecm_params(model):
         trainable = []
         for name, p in model.named_parameters():
@@ -252,11 +346,9 @@ def _main():
         if not memory_efficient:
             return
         if enable:
-            model.gradient_checkpointing_enable()
-            model.config.use_cache = False
+            enable_gradient_checkpointing(model)
         else:
-            model.gradient_checkpointing_disable()
-            model.config.use_cache = True
+            disable_gradient_checkpointing(model)
 
     best_score, best_metrics, best_variant, best_stream = None, {}, {"variant": "additive"}, []
     start_time = time.time()  # Track total runtime
@@ -275,8 +367,13 @@ def _main():
         help="Show debug output")
     parser.add_argument("--memory-efficient", action="store_true",
         default=os.getenv("MEMORY_EFFICIENT", "").lower() in ("1", "true", "yes"),
-        help="Enable bf16 weights, gradient checkpointing, and 8-bit AdamW (bitsandbytes). "
+        help="Enable bf16 weights, gradient checkpointing, and 8-bit AdamW (bitsandbytes, "
+             "falls back to AdamW when unavailable; see --optimizer). "
              "Reduces VRAM ~3x for training; use on <12 GB GPUs.")
+    parser.add_argument("--optimizer", choices=OPTIMIZER_CHOICES,
+        default=(os.getenv("OPTIMIZER", "auto").strip().lower() or "auto"),
+        help="auto (default): 8-bit AdamW when --memory-efficient and bitsandbytes is available, "
+             "else AdamW. adamw8bit: require bitsandbytes (fail instead of falling back). adamw: plain AdamW.")
     parser.add_argument("--freeze-base", action="store_true",
         default=os.getenv("FREEZE_BASE", "").lower() in ("1", "true", "yes"),
         help="Freeze base model weights and train only lambda_ecm parameters. "
@@ -286,14 +383,12 @@ def _main():
     # Merge old flag into the new one
     args.train = bool(args.train or args.train_mode)
 
-    if args.memory_efficient:
-        try:
-            import bitsandbytes  # noqa: F401
-        except ImportError as e:
-            raise RuntimeError(
-                "--memory-efficient requires bitsandbytes. "
-                "Install with: pip install bitsandbytes"
-            ) from e
+    optimizer_kind, optimizer_reason = resolve_optimizer(args.optimizer, args.memory_efficient)
+    if optimizer_kind == "adamw" and args.memory_efficient and args.optimizer == "auto":
+        print(f"  {YELLOW}! 8-bit AdamW unavailable ({optimizer_reason}); using torch AdamW. "
+              f"Optimizer state will be about 2x the model size in VRAM. "
+              f"Install bitsandbytes or set OPTIMIZER=adamw8bit to make this an error.{RESET}")
+    print(f"[INFO] Optimizer: {optimizer_kind} ({optimizer_reason})")
 
     if not args.api_key:
         raise RuntimeError("API token missing. Provide --api_key or set AOC_MODULATION_TOKEN in the environment")
@@ -518,7 +613,10 @@ def _main():
         print(f"  {BOLD}Active optimizations:{RESET}")
         print(f"    {GREEN}+{RESET} {BOLD}bf16 weights{RESET}           {DIM}halves model + activation memory (3 GB → 1.5 GB for 0.8B model){RESET}")
         print(f"    {GREEN}+{RESET} {BOLD}gradient checkpointing{RESET} {DIM}re-computes activations in backward pass instead of storing{RESET}")
-        print(f"    {GREEN}+{RESET} {BOLD}8-bit AdamW{RESET}            {DIM}stores optimizer state in int8 via bitsandbytes{RESET}")
+        if optimizer_kind == "adamw8bit":
+            print(f"    {GREEN}+{RESET} {BOLD}8-bit AdamW{RESET}            {DIM}stores optimizer state in int8 via bitsandbytes{RESET}")
+        else:
+            print(f"    {YELLOW}-{RESET} {BOLD}8-bit AdamW off{RESET}        {DIM}{optimizer_reason}; plain AdamW{RESET}")
         print()
         if args.freeze_base:
             print(f"  {GREEN}+ --freeze-base active:{RESET} {DIM}only lambda_ecm params train — optimizer state ~6 GB → ~1.5 GB.{RESET}")
@@ -550,9 +648,13 @@ def _main():
         model.config.pad_token_id = model.config.eos_token_id
         is_seq2seq = False
 
-    # Clone a baseline copy before ECM injection
+    log_gpu_memory("model loaded")
+
+    # No separate baseline copy: the baseline eval below runs on `model` before
+    # any ECM is injected into it (manual mode injects after the eval; auto
+    # mode never injects into `model`, only into per-trial copies). A deepcopy
+    # here kept a second full model on the GPU for the whole run (18 GB for 9B).
     from copy import deepcopy
-    baseline_model = deepcopy(model)
 
     # --- Extract config from recipe ---
     mode = recipe.get("mode") or "manual"
@@ -629,8 +731,9 @@ def _main():
     #  Base baseline (for both manual and auto flows)
     # =========================
     baseline_metrics, baseline_stream = evaluate_baseline(
-        mc, baseline_model, tokenizer, args.model_template_id, ds_name, ds_config, ds_split, steps
+        mc, model, tokenizer, args.model_template_id, ds_name, ds_config, ds_split, steps
     )
+    log_gpu_memory("after baseline eval")
     summary = {
         "job_id": job_id,
         "mode": mode,
@@ -689,7 +792,7 @@ def _main():
                 print(f"  {DIM}Training {sum(p.numel() for p in trainable):,} ECM params (base model frozen){RESET}")
             else:
                 trainable = list(model.parameters())
-            optimizer = _make_optimizer(trainable, lr=1e-4, memory_efficient=args.memory_efficient)
+            optimizer = make_optimizer(trainable, lr=1e-4, kind=optimizer_kind)
             model.train()
 
             for step_idx in range(steps):
@@ -801,6 +904,9 @@ def _main():
 
                 heartbeat_progress(step=step_idx + 1)
 
+            log_gpu_memory("after training")
+            release_training_state(model, optimizer)
+            optimizer = None
             _set_memory_efficient_training(model, enable=False, memory_efficient=args.memory_efficient)
 
         else:
@@ -906,6 +1012,7 @@ def _main():
             exp_config={**trial_cfg, "runtime": total_runtime},  # ✅ pass ephaptic config + runtime
             indispensability_metrics=indisp_metrics,
         )
+        log_gpu_memory("end of run")
         print(f"[INFO] Reports saved under: {run_dir}")
         print("[DONE] Manual mode finished successfully.")
 
@@ -979,7 +1086,7 @@ def _main():
                         print(f"  {DIM}Training {sum(p.numel() for p in trainable):,} ECM params per trial (base model frozen){RESET}")
                 else:
                     trainable = list(model_trial.parameters())
-                optimizer = _make_optimizer(trainable, lr=1e-4, memory_efficient=args.memory_efficient)
+                optimizer = make_optimizer(trainable, lr=1e-4, kind=optimizer_kind)
                 model_trial.train()
 
                 for step_idx in range(steps):
@@ -1090,6 +1197,9 @@ def _main():
 
                     heartbeat_progress(step=step_idx + 1)
 
+                log_gpu_memory(f"after trial {trial_num} training")
+                release_training_state(model_trial, optimizer)
+                optimizer = None
                 _set_memory_efficient_training(model_trial, enable=False, memory_efficient=args.memory_efficient)
 
             else:
