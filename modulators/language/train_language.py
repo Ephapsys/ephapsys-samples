@@ -81,8 +81,25 @@ def with_spinner(msg, fn, *args, no_spinner=False, **kwargs):
         t.join()
     return result
 
+# Set once the ModulatorClient exists; phase() and heartbeat_progress() tag the
+# SDK's background heartbeat (issue #204) so the platform shows where a job is.
+_HEARTBEAT_CLIENT = [None]
+
+
+def heartbeat_progress(step=None, phase_name=None):
+    """Attach step/phase to the next heartbeat. No network call; no-op on SDKs without heartbeats."""
+    setter = getattr(_HEARTBEAT_CLIENT[0], "set_heartbeat_progress", None)
+    if setter is None:
+        return
+    try:
+        setter(step=step, phase=phase_name)
+    except Exception:
+        pass
+
+
 def phase(msg):
     print(f"\n  {GOLD}>>>{RESET} {BOLD}{msg}{RESET}")
+    heartbeat_progress(phase_name=msg)
 
 def evaluate_baseline(mc, model, tokenizer, model_template_id, ds_name, ds_config, ds_split, steps):
     """Run a baseline (unmodulated) evaluation for comparison."""
@@ -178,7 +195,26 @@ def inspect_lambda(model, label="Λ"):
     print(f"[WARN] No ephaptic Λ found in model during {label} inspection.")
     return None
 
+def stop_heartbeat():
+    """Stop the SDK's background heartbeat for this run. No-op on SDKs without heartbeats."""
+    stopper = getattr(_HEARTBEAT_CLIENT[0], "stop_heartbeat", None)
+    if stopper is None:
+        return
+    try:
+        stopper()
+    except Exception:
+        pass
+
+
 def main():
+    """Run the trainer; the job's heartbeat stops however the run ends (finish, error, Ctrl+C)."""
+    try:
+        _main()
+    finally:
+        stop_heartbeat()
+
+
+def _main():
     import torch
     from transformers import (
         AutoConfig,
@@ -271,6 +307,7 @@ def main():
 
     # --- Setup client ---
     mc = ModulatorClient(args.base_url, args.api_key)
+    _HEARTBEAT_CLIENT[0] = mc
     _active_job_id = [None]  # mutable for cleanup handler
 
     def _cleanup_on_exit(signum=None, frame=None):
@@ -762,6 +799,8 @@ def main():
                     step=step_idx + 1,
                 )
 
+                heartbeat_progress(step=step_idx + 1)
+
             _set_memory_efficient_training(model, enable=False, memory_efficient=args.memory_efficient)
 
         else:
@@ -1048,6 +1087,8 @@ def main():
                         report,
                         step=step_idx + 1,
                     )
+
+                    heartbeat_progress(step=step_idx + 1)
 
                 _set_memory_efficient_training(model_trial, enable=False, memory_efficient=args.memory_efficient)
 
