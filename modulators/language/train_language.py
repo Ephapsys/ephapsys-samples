@@ -195,7 +195,26 @@ def inspect_lambda(model, label="Λ"):
     print(f"[WARN] No ephaptic Λ found in model during {label} inspection.")
     return None
 
+def stop_heartbeat():
+    """Stop the SDK's background heartbeat for this run. No-op on SDKs without heartbeats."""
+    stopper = getattr(_HEARTBEAT_CLIENT[0], "stop_heartbeat", None)
+    if stopper is None:
+        return
+    try:
+        stopper()
+    except Exception:
+        pass
+
+
 def main():
+    """Run the trainer; the job's heartbeat stops however the run ends (finish, error, Ctrl+C)."""
+    try:
+        _main()
+    finally:
+        stop_heartbeat()
+
+
+def _main():
     import torch
     from transformers import (
         AutoConfig,
