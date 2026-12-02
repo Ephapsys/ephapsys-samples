@@ -6,6 +6,10 @@ datasets>=2.19.1
 evaluate>=0.4.6
 huggingface-hub>=1.8.0
 hf_transfer>=0.1.9
+# 8-bit AdamW for MEMORY_EFFICIENT training (bf16 + grad checkpointing +
+# AdamW8bit is what lets a 9B model train on one 80 GB GPU). Linux/CUDA only;
+# elsewhere the trainer falls back to torch AdamW (see OPTIMIZER in README).
+bitsandbytes>=0.45.5,<1; sys_platform == "linux"
 
 # Metrics and evaluation
 scikit-learn>=1.4.0
