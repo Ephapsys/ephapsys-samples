@@ -377,6 +377,41 @@ def main():
             _allowed_variants = ["additive", "multiplicative"]
             print(f"[INFO] AOC_GOVERNANCE_MODE={gov_mode} → variant search includes both additive and multiplicative")
 
+        # ECM_EPSILON_LOW / ECM_EPSILON_HIGH override the submitted search range.
+        # WARNING: in indispensable governance mode the platform backend clamps
+        # the submitted range to [0.3, 0.8] via max(low, 0.3) / min(high, 0.8).
+        # Submitting low < 0.3 or high < 0.3 produces an inverted range after
+        # clamping (e.g. [0.001, 0.02] → [0.3, 0.02]), which corrupts the
+        # Bayesian search.  The override therefore only takes effect in
+        # standard governance mode; in indispensable mode it is ignored and the
+        # defaults [0.3, 0.8] are used (the backend would override anyway).
+        _eps_override_low  = os.getenv("ECM_EPSILON_LOW")
+        _eps_override_high = os.getenv("ECM_EPSILON_HIGH")
+        _override_requested = bool(_eps_override_low or _eps_override_high)
+        if _override_requested and gov_mode in _indisp_modes:
+            print(
+                f"{YELLOW}[WARN] ECM_EPSILON_LOW/HIGH are set but governance mode is "
+                f"'{gov_mode}': the platform backend clamps epsilon to [0.3, 0.8] "
+                f"and would invert the submitted range.  Override IGNORED; using "
+                f"defaults [0.3, 0.8].  To use a custom epsilon range, switch to "
+                f"AOC_GOVERNANCE_MODE=standard and include only multiplicative in "
+                f"the variant search space.{RESET}"
+            )
+            _eps_low, _eps_high = 0.3, 0.8
+        elif _override_requested:
+            _eps_low  = float(_eps_override_low  or "0.3")
+            _eps_high = float(_eps_override_high or "0.8")
+            if not (math.isfinite(_eps_low) and math.isfinite(_eps_high) and _eps_low < _eps_high):
+                raise ValueError(
+                    f"ECM_EPSILON_LOW={_eps_low} / ECM_EPSILON_HIGH={_eps_high} form an "
+                    f"invalid range (must be finite and low < high)."
+                )
+            print(f"[INFO] ECM epsilon search range overridden by env: [{_eps_low}, {_eps_high}]"
+                  " (ECM_EPSILON_LOW / ECM_EPSILON_HIGH; governance=standard, no backend clamping)")
+        else:
+            _eps_low, _eps_high = 0.3, 0.8
+            print(f"[INFO] ECM epsilon search range: [{_eps_low}, {_eps_high}] (defaults)")
+
         kpi = {
             "targets": [
                 {"name": "accuracy", "direction": "max", "weight": 1},
@@ -415,7 +450,16 @@ def main():
                 # Tightened to ±50% around canonical, which keeps AOC inside
                 # the empirically-validated sweet spot while still letting it
                 # find better-than-canonical configurations.
-                "epsilon": {"low": 0.3, "high": 0.8},   # was [0.0, 2.0]; canonical 0.5
+                # ECM_EPSILON_LOW / ECM_EPSILON_HIGH override the defaults.
+                # For large models (≥7B) with many hooks, the multiplicative
+                # variant compounds per-hook amplification across all
+                # nn.Linear layers with out_features==hidden_dim (typically
+                # q_proj, o_proj, down_proj ≈ 3×n_layers hooks).  For 9B
+                # with 36 layers (~108 hooks) the stable range is roughly
+                # ε < 1/(n_hooks × silu(λ₀ × |x|)) ≈ 0.03.  Set
+                # ECM_EPSILON_LOW=0.001 ECM_EPSILON_HIGH=0.02 in helloworld
+                # .env for 9B runs; leave unset to keep the 0.8B defaults.
+                "epsilon": {"low": _eps_low, "high": _eps_high},   # was [0.0, 2.0]; canonical 0.5; override via ECM_EPSILON_LOW/HIGH
                 "lambda0": {"low": 0.1, "high": 0.4},   # was [0.0, 0.5]; canonical 0.2296
                 "phi": ["identity", "relu", "tanh", "silu", "gelu"],
                 # "transpose" dropped from search: it's a mislabeled anti-diagonal
@@ -471,7 +515,7 @@ def main():
     config = AutoConfig.from_pretrained(local_model_dir, local_files_only=True)
     tokenizer = AutoTokenizer.from_pretrained(local_model_dir, local_files_only=True)
 
-    load_dtype = torch.bfloat16 if args.memory_efficient else None
+    load_dtype = torch.bfloat16 if args.memory_efficient else torch.float32
     if args.memory_efficient:
         print()
         print(f"  {GOLD}━━━ MEMORY_EFFICIENT mode enabled ━━━{RESET}")
@@ -498,24 +542,83 @@ def main():
         print(f"  {DIM}[HINT] Running in fp32. If OOM on GPU, try {hint} (or {env_hint}){RESET}")
 
     # Detect model type
+    _num_gpus = torch.cuda.device_count() if device == "cuda" else 0
+    if _num_gpus > 1:
+        # Pipeline-parallel load: shard layers across all visible GPUs.
+        # Reserve 90 % of each device's VRAM.
+        _max_mem = {i: f"{int(torch.cuda.get_device_properties(i).total_memory * 0.90 / 2**30)}GiB"
+                    for i in range(_num_gpus)}
+        print(f"  {GOLD}Multi-GPU detected ({_num_gpus}× GPU); using device_map='auto' "
+              f"max_memory={_max_mem}{RESET}")
+        # use_kernels=False: suppresses hub-kernel auto-loading; a prior run reached
+        # kernelize() and crashed (AttributeError: 'int' has no attribute 'type').
+        # device_map='auto': a prior run with 'balanced_low_0' produced a cross-device
+        # RuntimeError (cuda:0 vs cuda:1) in embed_tokens during evaluate_baseline.
+        # 'auto' fills GPU 0 first; for an 18 GB bf16 model on 2×71 GB H100s it is
+        # expected to place all layers on cuda:0, but this is unverified — actual
+        # placement and baseline_model copy placement are logged after loading.
+        _load_kwargs = dict(local_files_only=True, torch_dtype=load_dtype,
+                            device_map="auto", max_memory=_max_mem,
+                            use_kernels=False)
+    else:
+        _load_kwargs = dict(local_files_only=True, torch_dtype=load_dtype)
+
     if config.model_type in ["t5", "bart", "mbart", "pegasus", "mt5"]:
         print(f"  {BLUE}>{RESET} Detected Seq2Seq model: {BOLD}{config.model_type}{RESET}")
+        _lk = _load_kwargs
         model = with_spinner("Loading model weights",
-            lambda: AutoModelForSeq2SeqLM.from_pretrained(local_model_dir, local_files_only=True, torch_dtype=load_dtype).to(device))
+            lambda: AutoModelForSeq2SeqLM.from_pretrained(local_model_dir, **_lk)
+                    if _num_gpus > 1 else
+                    AutoModelForSeq2SeqLM.from_pretrained(local_model_dir, **_lk).to(device))
         encoder = model.get_encoder()
         is_seq2seq = True
     else:
         print(f"  {BLUE}>{RESET} Detected Causal LM: {BOLD}{config.model_type}{RESET}")
+        _lk = _load_kwargs
         model = with_spinner("Loading model weights",
-            lambda: AutoModelForCausalLM.from_pretrained(local_model_dir, local_files_only=True, torch_dtype=load_dtype).to(device))
+            lambda: AutoModelForCausalLM.from_pretrained(local_model_dir, **_lk)
+                    if _num_gpus > 1 else
+                    AutoModelForCausalLM.from_pretrained(local_model_dir, **_lk).to(device))
         encoder = model  # causal LMs have no separate encoder
         tokenizer.pad_token = tokenizer.eos_token
         model.config.pad_token_id = model.config.eos_token_id
         is_seq2seq = False
 
+    # For multi-GPU pipeline models, input tensors go to the first pipeline device.
+    if _num_gpus > 1:
+        device = next(model.parameters()).device
+        # Diagnostic: log actual device placement so cross-device issues can be traced.
+        _hf_device_map = getattr(model, "hf_device_map", None)
+        try:
+            _embed_dev = model.model.embed_tokens.weight.device
+        except AttributeError:
+            _embed_dev = "unknown"
+        print(f"  [device_map] hf_device_map={_hf_device_map}")
+        print(f"  [device_map] embed_tokens.weight.device={_embed_dev}")
+
+    # Log actual loaded dtype so operators can verify fp32 vs bf16.
+    # Reports all distinct dtypes across all parameters to catch partial casts.
+    _all_param_dtypes = {p.dtype for p in model.parameters()}
+    _actual_dtype = next(model.parameters()).dtype
+    print(f"  [dtype] requested={load_dtype}; "
+          f"first_param={_actual_dtype}; "
+          f"all_param_dtypes={_all_param_dtypes}")
+
     # Clone a baseline copy before ECM injection
     from copy import deepcopy
     baseline_model = deepcopy(model)
+    # Diagnostic: verify baseline_model placement after deepcopy (baseline_model is used
+    # in evaluate_baseline, not model — a prior cross-device error happened there).
+    if _num_gpus > 1:
+        try:
+            _bm_embed = baseline_model.model.embed_tokens
+            _bm_embed_dev = _bm_embed.weight.device
+            _bm_hook = getattr(getattr(_bm_embed, "_hf_hook", None), "execution_device", "no-hook")
+        except AttributeError:
+            _bm_embed_dev = "unknown"
+            _bm_hook = "unknown"
+        print(f"  [device_map] baseline_model embed_tokens.weight.device={_bm_embed_dev}")
+        print(f"  [device_map] baseline_model embed_tokens._hf_hook.execution_device={_bm_hook}")
 
     # --- Extract config from recipe ---
     mode = recipe.get("mode") or "manual"
@@ -594,6 +697,13 @@ def main():
     baseline_metrics, baseline_stream = evaluate_baseline(
         mc, baseline_model, tokenizer, args.model_template_id, ds_name, ds_config, ds_split, steps
     )
+    # baseline_model is only needed for evaluate_baseline above. Move it to CPU now
+    # so its 33.5 GiB (fp32) or 16.8 GiB (bf16) are free on GPU 0 before model_trial
+    # is deepcopied. This is safe: baseline_model is never referenced again after here.
+    baseline_model.cpu()
+    import gc; gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     summary = {
         "job_id": job_id,
         "mode": mode,
@@ -677,6 +787,9 @@ def main():
 
                     loss = outputs.loss
                     logits = outputs.logits
+                    # labels/mask on input device (cuda:0); preds on logits
+                    # device (last shard in pipeline-parallel mode).
+                    labels = inputs["input_ids"].to(logits.device)
                     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else -100
                     mask = (labels != pad_id)
                     preds = logits.argmax(dim=-1)
@@ -694,7 +807,9 @@ def main():
                     loss = outputs.loss
                     logits = outputs.logits
                     shift_logits = logits[:, :-1, :].contiguous()
-                    shift_labels = labels[:, 1:].contiguous()
+                    # shift_labels on input device (cuda:0); pred_ids on logits
+                    # device (last shard in pipeline-parallel mode).
+                    shift_labels = labels[:, 1:].contiguous().to(shift_logits.device)
                     with torch.no_grad():
                         pred_ids = shift_logits.argmax(dim=-1)
                         mask = (shift_labels != (tokenizer.pad_token_id or -100))
@@ -722,9 +837,30 @@ def main():
                     final_loss = loss
                     indisp_val = None
 
-                optimizer.zero_grad()
-                final_loss.backward()
-                optimizer.step()
+                _manual_clip_val = os.getenv("ECM_GRAD_CLIP_NORM", "").strip()
+                _manual_clip = float(_manual_clip_val) if _manual_clip_val else None
+                if _manual_clip is not None and not (math.isfinite(_manual_clip) and _manual_clip > 0):
+                    raise ValueError(f"ECM_GRAD_CLIP_NORM must be a positive finite float, got {_manual_clip!r}")
+                if not math.isfinite(final_loss.item()):
+                    sys.stdout.write(
+                        f"\r{YELLOW}[MANUAL]{RESET} {GREEN}Step {step_idx + 1:03d}/{steps}{RESET} "
+                        f"| {YELLOW}SKIPPED — final_loss non-finite{RESET}   "
+                    )
+                    sys.stdout.flush()
+                else:
+                    optimizer.zero_grad()
+                    final_loss.backward()
+                    _max = _manual_clip if _manual_clip is not None else float("inf")
+                    _gnorm = torch.nn.utils.clip_grad_norm_(trainable, max_norm=_max).item()
+                    if math.isfinite(_gnorm):
+                        optimizer.step()
+                    else:
+                        optimizer.zero_grad()
+                        sys.stdout.write(
+                            f"\r{YELLOW}[MANUAL]{RESET} {GREEN}Step {step_idx + 1:03d}/{steps}{RESET} "
+                            f"| {YELLOW}SKIPPED — grad_norm non-finite{RESET}   "
+                        )
+                        sys.stdout.flush()
 
                 metric = {
                     "step": step_idx + 1,
@@ -964,7 +1100,10 @@ def main():
                         )
                         loss = outputs.loss
                         logits = outputs.logits
-                        labels = inputs["input_ids"]
+                        # labels/mask come from the input device (cuda:0);
+                        # preds come from the logits device (last shard).
+                        # Move labels to match before element-wise comparison.
+                        labels = inputs["input_ids"].to(logits.device)
                         pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else -100
                         mask = (labels != pad_id)
                         preds = logits.argmax(dim=-1)
@@ -980,7 +1119,10 @@ def main():
                         loss = outputs.loss
                         logits = outputs.logits
                         shift_logits = logits[:, :-1, :].contiguous()
-                        shift_labels = labels[:, 1:].contiguous()
+                        # shift_labels comes from the input device (cuda:0);
+                        # pred_ids comes from the logits device (last shard in
+                        # pipeline-parallel mode).  Move labels to match.
+                        shift_labels = labels[:, 1:].contiguous().to(shift_logits.device)
                         with torch.no_grad():
                             pred_ids = shift_logits.argmax(dim=-1)
                             mask = (shift_labels != (tokenizer.pad_token_id or -100))
@@ -1010,9 +1152,41 @@ def main():
                         final_loss = loss
                         indisp_val = None
 
-                    optimizer.zero_grad()
-                    final_loss.backward()
-                    optimizer.step()
+                    # Skip backward if loss is non-finite; propagating NaN
+                    # through the optimizer corrupts its momentum state for all
+                    # subsequent steps, making the entire trial unrecoverable.
+                    if not math.isfinite(final_loss.item()):
+                        sys.stdout.write(
+                            f"\r{YELLOW}[TRIAL {trial_num}/{budget}] {GREEN}Step {step_idx + 1:03d}/{steps}{RESET} "
+                            f"| {YELLOW}SKIPPED — final_loss={final_loss.item():.4f} (non-finite){RESET}   "
+                        )
+                        sys.stdout.flush()
+                    else:
+                        optimizer.zero_grad()
+                        final_loss.backward()
+                        # Check gradient norm; optionally clip.
+                        # ECM_GRAD_CLIP_NORM (float) enables clipping — unset
+                        # means finiteness check only (max_norm=1e9 ≈ no clip).
+                        # A finite loss can still yield non-finite gradients
+                        # (overflow in backward); if norm is non-finite, skip
+                        # the step to keep optimizer momentum states clean.
+                        _trial_clip_val = os.getenv("ECM_GRAD_CLIP_NORM", "").strip()
+                        _trial_clip = float(_trial_clip_val) if _trial_clip_val else None
+                        if _trial_clip is not None and not (math.isfinite(_trial_clip) and _trial_clip > 0):
+                            raise ValueError(f"ECM_GRAD_CLIP_NORM must be a positive finite float, got {_trial_clip!r}")
+                        _max_norm = _trial_clip if _trial_clip is not None else float("inf")
+                        _grad_norm = torch.nn.utils.clip_grad_norm_(
+                            trainable, max_norm=_max_norm
+                        ).item()
+                        if math.isfinite(_grad_norm):
+                            optimizer.step()
+                        else:
+                            optimizer.zero_grad()
+                            sys.stdout.write(
+                                f"\r{YELLOW}[TRIAL {trial_num}/{budget}] {GREEN}Step {step_idx + 1:03d}/{steps}{RESET} "
+                                f"| {YELLOW}SKIPPED — grad_norm non-finite{RESET}   "
+                            )
+                            sys.stdout.flush()
 
                     metric = {
                         "step": step_idx + 1,
@@ -1312,8 +1486,70 @@ def main():
             if best_score is None or score > best_score:
                 best_score, best_metrics, best_variant = score, last, trial_cfg
                 best_stream = list(metrics_stream)
+                # Free the previous best before updating the reference so its VRAM
+                # is reclaimed before the new winner is retained.
+                if best_model is not None and best_model is not model_trial:
+                    _prev = best_model
+                    best_model = None
+                    del _prev
+                    import gc as _gc; _gc.collect()
+                    if torch.cuda.is_available():
+                        for _d in range(torch.cuda.device_count()):
+                            with torch.cuda.device(_d):
+                                torch.cuda.empty_cache()
                 best_model = model_trial  # keep the trained, ECM-injected winner (ref survives next deepcopy)
                 print(f"{GREEN}[BEST] Updated best score={best_score:.3f}, config={best_variant}{RESET}")
+            else:
+                # This trial isn't the best; free its GPU memory immediately.
+                # For Causal LM: encoder_trial IS model_trial (same Python
+                # object).  The old conditional left encoder_trial alive after
+                # del model_trial, keeping the ref-count non-zero and the GPU
+                # memory pinned.  Delete encoder_trial unconditionally so both
+                # names are unbound before gc.collect().
+                # For Seq2Seq: encoder_trial is a distinct submodule object;
+                # deleting it also drops the parent submodule reference.
+                try:
+                    del encoder_trial
+                except NameError:
+                    pass
+                # optimizer holds tensor references into model_trial; drop it
+                # before the model so parameter storage is released together.
+                try:
+                    del optimizer
+                except NameError:
+                    pass
+                del model_trial
+                import gc as _gc; _gc.collect()
+                if torch.cuda.is_available():
+                    for _d in range(torch.cuda.device_count()):
+                        with torch.cuda.device(_d):
+                            torch.cuda.empty_cache()
+
+        # Guard: refuse to publish if no trial produced a usable model.
+        # Scoring bands per scorer: [-3, -1] = unusable (loss above tau or no
+        # held-out signal); [0, 1] = usable.  Score -1.0 is the top of the
+        # unusable band (not usable), so the threshold is 0 (strict).
+        # The guard is independent of best_metrics: a trial may set best_score
+        # without populating metrics if it errored mid-stream.
+        _allow_raw = os.getenv("AOC_ALLOW_BROKEN_BEST", "").strip().lower()
+        _allow_broken = _allow_raw in ("1", "true", "yes")
+        if best_score is not None and best_score < 0.0:
+            print(
+                f"\n{YELLOW}[ABORT] Best trial score={best_score:.3f} — no trial reached "
+                f"the usable band [0, 1].  Scores in [-3, -1] mean the model with ECM "
+                f"was worse than or indistinguishable from baseline.  "
+                f"Pipeline halted; no artifact saved.{RESET}\n"
+                f"  Inspect trial logs for NaN loss, zero accuracy, or held-out eval "
+                f"failure before restarting.\n"
+                f"  To continue anyway (not recommended), set AOC_ALLOW_BROKEN_BEST=1."
+            )
+            if not _allow_broken:
+                raise SystemExit(1)
+        elif best_score is None:
+            print(f"\n{YELLOW}[ABORT] No trial completed — best_score is None.  "
+                  f"Pipeline halted.{RESET}")
+            if not _allow_broken:
+                raise SystemExit(1)
 
         if best_metrics:
             total_runtime = time.time() - start_time

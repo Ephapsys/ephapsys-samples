@@ -641,6 +641,18 @@ create_agent_template() {
 
 if [[ "$FORCE_REGISTER" -eq 1 ]]; then
   MODEL_TEMPLATE_ID=""
+elif [[ -n "$MODEL_TEMPLATE_ID" ]]; then
+  # Honor explicitly configured MODEL_TEMPLATE_ID: validate REGISTERED status
+  # directly, then use it without running the resolver (which would pick the
+  # newest matching template regardless of which ID was configured).
+  _precfg_status=$(curl -sS "${AUTH_HEADER[@]}" "${AOC_API}/models/${MODEL_TEMPLATE_ID}" \
+    | jq -r '(.status // "") | ascii_upcase' 2>/dev/null || true)
+  if [[ "$_precfg_status" == "REGISTERED" ]]; then
+    info "Using pre-configured template ${MODEL_TEMPLATE_ID} (status=REGISTERED)"
+  else
+    error "MODEL_TEMPLATE_ID=${MODEL_TEMPLATE_ID} has status '${_precfg_status:-not found}'. Set FORCE_REGISTER=1 to register a new one or clear MODEL_TEMPLATE_ID to auto-resolve."
+    exit 1
+  fi
 else
   MODEL_TEMPLATE_ID="$(resolve_model_template || true)"
 fi

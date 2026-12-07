@@ -24,6 +24,11 @@ absl-py>=2.1.0
 nltk>=3.9.0
 bert_score>=0.3.13
 
+# Multi-GPU model loading (required when device_map is used on 2+ GPU instances)
+accelerate>=0.30.0
+# 8-bit AdamW optimizer (required when MEMORY_EFFICIENT=true)
+bitsandbytes>=0.43.0
+
 # Utilities
 numpy>=1.26.0
 pandas>=2.2.0
