@@ -566,6 +566,34 @@ LAMBDA_SSH_KEY_NAME=${LAMBDA_SSH_KEY_NAME:-}
 LAMBDA_SSH_KEY_PATH=${LAMBDA_SSH_KEY_PATH:-}
 LAMBDA_INSTANCE_TYPES=${LAMBDA_INSTANCE_TYPES:-gpu_1x_a100,gpu_1x_a100_sxm4,gpu_1x_a10}
 LAMBDA_API_BASE=${LAMBDA_API_BASE:-https://cloud.lambdalabs.com/api/v1}
+# ECM / AOC trainer settings forwarded to the remote worker.
+# Without these lines, --mode lambda runs (rsync) would not inherit the
+# launching shell's environment; --mode local runs already inherit via
+# the subshell, but explicit forwarding keeps both modes consistent.
+ECM_EPSILON_LOW=${ECM_EPSILON_LOW:-}
+ECM_EPSILON_HIGH=${ECM_EPSILON_HIGH:-}
+ECM_GRAD_CLIP_NORM=${ECM_GRAD_CLIP_NORM:-}
+MEMORY_EFFICIENT=${MEMORY_EFFICIENT:-}
+FREEZE_BASE=${FREEZE_BASE:-}
+# Recommended by PyTorch when OOM is due to memory fragmentation (reserved but
+# unallocated). Reduces peak fragmentation without changing model behavior.
+PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+INDISP_MIN_STEPS=${INDISP_MIN_STEPS:-}
+HELLOWORLD_MODEL_REPO=${HELLOWORLD_MODEL_REPO:-}
+# HELLOWORLD_MODEL_NAME intentionally omitted: the worker does not read it, and
+# space-containing display names would be split by the grep|xargs consumer in
+# modulate_local.sh.
+AOC_LR=${AOC_LR:-}
+AOC_TRAIN_MAX_LENGTH=${AOC_TRAIN_MAX_LENGTH:-}
+# EVAL_MAX_LENGTH: tokenizer truncation for evaluation inputs in
+# compute_language_metrics_stream (SDK resolve_eval_max_length, default 512).
+# Should match AOC_TRAIN_MAX_LENGTH so train and eval see the same context window.
+# Explicitly writes the default (512) when unset, so the worker never sees an
+# empty string — the SDK uses os.environ.get("EVAL_MAX_LENGTH","512") which
+# returns "" (not "512") when the key is present-but-empty, causing ValueError.
+EVAL_MAX_LENGTH=${EVAL_MAX_LENGTH:-512}
+AOC_LAMBDA0_LOW=${AOC_LAMBDA0_LOW:-}
+AOC_LAMBDA0_HIGH=${AOC_LAMBDA0_HIGH:-}
 EOF
 }
 

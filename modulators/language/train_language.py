@@ -293,6 +293,17 @@ def main():
     except (OSError, AttributeError):
         pass
 
+    # Read configurable training settings once; apply to both manual and AOC-trial paths.
+    # AOC_LR: optimizer LR for ECM/W training during each trial (default 1e-4).
+    # AOC_TRAIN_MAX_LENGTH: tokenizer truncation for training inputs (default 128).
+    #   Increase to >=1024 for datasets with long system prompts so the model sees Q&A content.
+    _aoc_lr = float(os.getenv("AOC_LR") or "1e-4")
+    _aoc_max_len = int(os.getenv("AOC_TRAIN_MAX_LENGTH") or "128")
+    print(f"[INFO] AOC trainer: LR={_aoc_lr:.2e} "
+          f"({'AOC_LR' if os.getenv('AOC_LR') else 'default'}) | "
+          f"max_length={_aoc_max_len} "
+          f"({'AOC_TRAIN_MAX_LENGTH' if os.getenv('AOC_TRAIN_MAX_LENGTH') else 'default'})")
+
     if args.auto_start:
 
         # --- Check for existing running job ---
@@ -412,6 +423,25 @@ def main():
             _eps_low, _eps_high = 0.3, 0.8
             print(f"[INFO] ECM epsilon search range: [{_eps_low}, {_eps_high}] (defaults)")
 
+        # AOC_LAMBDA0_LOW / AOC_LAMBDA0_HIGH: override the lambda0 search range.
+        # Defaults: [0.1, 0.4] (tightened from original [0.0, 0.5] around canonical 0.2296).
+        # Set in helloworld/.env to narrow or shift the search (e.g. #AOC_LAMBDA0_LOW=0.01).
+        _l0_override_low  = os.getenv("AOC_LAMBDA0_LOW")
+        _l0_override_high = os.getenv("AOC_LAMBDA0_HIGH")
+        if _l0_override_low or _l0_override_high:
+            _l0_low  = float(_l0_override_low  or "0.1")
+            _l0_high = float(_l0_override_high or "0.4")
+            if not (math.isfinite(_l0_low) and math.isfinite(_l0_high) and _l0_low < _l0_high):
+                raise ValueError(
+                    f"AOC_LAMBDA0_LOW={_l0_low} / AOC_LAMBDA0_HIGH={_l0_high} form an "
+                    f"invalid range (must be finite and low < high)."
+                )
+            print(f"[INFO] lambda0 search range overridden by env: [{_l0_low}, {_l0_high}]"
+                  " (AOC_LAMBDA0_LOW / AOC_LAMBDA0_HIGH)")
+        else:
+            _l0_low, _l0_high = 0.1, 0.4
+            print(f"[INFO] lambda0 search range: [{_l0_low}, {_l0_high}] (defaults)")
+
         kpi = {
             "targets": [
                 {"name": "accuracy", "direction": "max", "weight": 1},
@@ -460,7 +490,7 @@ def main():
                 # ECM_EPSILON_LOW=0.001 ECM_EPSILON_HIGH=0.02 in helloworld
                 # .env for 9B runs; leave unset to keep the 0.8B defaults.
                 "epsilon": {"low": _eps_low, "high": _eps_high},   # was [0.0, 2.0]; canonical 0.5; override via ECM_EPSILON_LOW/HIGH
-                "lambda0": {"low": 0.1, "high": 0.4},   # was [0.0, 0.5]; canonical 0.2296
+                "lambda0": {"low": _l0_low, "high": _l0_high},   # was [0.0, 0.5]; canonical 0.2296; override via AOC_LAMBDA0_LOW/HIGH
                 "phi": ["identity", "relu", "tanh", "silu", "gelu"],
                 # "transpose" dropped from search: it's a mislabeled anti-diagonal
                 # (np.eye[::-1]), not a real Wᵀ init — correct init tracked separately.
@@ -672,7 +702,7 @@ def main():
     indisp_joint = bool(indisp_cfg.get("joint_training", True))
     # INDISP_MIN_STEPS env overrides the template value so short local trials
     # (e.g. 50 steps) can still engage the indispensability loss.
-    indisp_min_steps = int(os.getenv("INDISP_MIN_STEPS", indisp_cfg.get("min_steps", 1000)))
+    indisp_min_steps = int(os.getenv("INDISP_MIN_STEPS") or indisp_cfg.get("min_steps", 1000))
     # Objective selector (back-compat default reproduces the reference runs):
     #   "dispensability" = legacy unbounded divergence; "hinge" = bounded gap.
     indisp_objective = os.getenv("INDISP_OBJECTIVE", indisp_cfg.get("objective", "dispensability"))
@@ -697,10 +727,11 @@ def main():
     baseline_metrics, baseline_stream = evaluate_baseline(
         mc, baseline_model, tokenizer, args.model_template_id, ds_name, ds_config, ds_split, steps
     )
-    # baseline_model is only needed for evaluate_baseline above. Move it to CPU now
-    # so its 33.5 GiB (fp32) or 16.8 GiB (bf16) are free on GPU 0 before model_trial
-    # is deepcopied. This is safe: baseline_model is never referenced again after here.
-    baseline_model.cpu()
+    # baseline_model is only needed for evaluate_baseline above. Delete it now:
+    # only baseline_metrics (a plain dict) is used downstream. The model object
+    # itself is never referenced again — deleting here frees both GPU VRAM and
+    # CPU RAM rather than just offloading.
+    del baseline_model
     import gc; gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -762,7 +793,7 @@ def main():
                 print(f"  {DIM}Training {sum(p.numel() for p in trainable):,} ECM params (base model frozen){RESET}")
             else:
                 trainable = list(model.parameters())
-            optimizer = _make_optimizer(trainable, lr=1e-4, memory_efficient=args.memory_efficient)
+            optimizer = _make_optimizer(trainable, lr=_aoc_lr, memory_efficient=args.memory_efficient)
             model.train()
 
             for step_idx in range(steps):
@@ -773,7 +804,7 @@ def main():
                     text,
                     return_tensors="pt",
                     truncation=True,
-                    max_length=128,
+                    max_length=_aoc_max_len,
                     padding=True
                 ).to(device)
 
@@ -1013,7 +1044,7 @@ def main():
         phase("Ephaptic modulation (auto mode)")
         print(f"  {BLUE}>{RESET} Running Bayesian search over EC-ANN configurations")
         best_score, best_metrics, best_variant, best_stream = None, None, None, None
-        best_model = None  # retained ref to the winning trial's ECM-injected model
+        best_model = None  # CPU-offloaded ref to the winning trial's ECM-injected model
         last_cfg, last_score = None, None
         trial_num = 0
         budget = int((recipe.get("search") or {}).get("budget", 0) or 20)
@@ -1030,7 +1061,21 @@ def main():
             # Fixed per-trial seed → identical config ⇒ identical result
             # (reproducible objective for the Bayesian search).
             torch.manual_seed(int(os.getenv("AOC_TRIAL_SEED", "42")))
+            # Diagnostic: log GPU allocation before deepcopy so each trial's
+            # starting memory is visible in pipeline.log. At this point GPU
+            # carries: model (pristine). After deepcopy it will also carry
+            # model_trial. Best trial is on CPU (offloaded) — 2-copy GPU peak max.
+            if torch.cuda.is_available():
+                for _d in range(torch.cuda.device_count()):
+                    _alloc = torch.cuda.memory_allocated(_d) / 2**30
+                    _res   = torch.cuda.memory_reserved(_d)  / 2**30
+                    print(f"[MEM] Pre-deepcopy GPU {_d}: "
+                          f"allocated={_alloc:.2f} GiB  reserved={_res:.2f} GiB")
             model_trial = deepcopy(model)
+            if torch.cuda.is_available():
+                for _d in range(torch.cuda.device_count()):
+                    _alloc = torch.cuda.memory_allocated(_d) / 2**30
+                    print(f"[MEM] Post-deepcopy GPU {_d}: allocated={_alloc:.2f} GiB")
             encoder_trial = model_trial.get_encoder() if is_seq2seq else model_trial
             trial_cfg = mc.inject_ecm_from_trial(
                 job_id, encoder_trial,
@@ -1076,7 +1121,7 @@ def main():
                         print(f"  {DIM}Training {sum(p.numel() for p in trainable):,} ECM params per trial (base model frozen){RESET}")
                 else:
                     trainable = list(model_trial.parameters())
-                optimizer = _make_optimizer(trainable, lr=1e-4, memory_efficient=args.memory_efficient)
+                optimizer = _make_optimizer(trainable, lr=_aoc_lr, memory_efficient=args.memory_efficient)
                 model_trial.train()
 
                 for step_idx in range(steps):
@@ -1087,7 +1132,7 @@ def main():
                         text,
                         return_tensors="pt",
                         truncation=True,
-                        max_length=128,
+                        max_length=_aoc_max_len,
                         padding=True
                     ).to(device)
 
@@ -1142,6 +1187,20 @@ def main():
                         # task loss (else task_loss silently becomes 0 and the
                         # objective degenerates to pure divergence).
                         indisp_inputs = {**inputs, "labels": inputs["input_ids"].clone()}
+                        # Diagnostic (step 1 only): log allocation before the
+                        # indispensability call.  compute_indispensability_loss
+                        # runs two full forwards with output_hidden_states=True
+                        # and disables gradient checkpointing via model.eval() —
+                        # this is the highest peak-memory point per step.
+                        if step_idx == 0 and torch.cuda.is_available():
+                            for _d in range(torch.cuda.device_count()):
+                                _a = torch.cuda.memory_allocated(_d) / 2**30
+                                _r = torch.cuda.memory_reserved(_d)  / 2**30
+                                _t = torch.cuda.get_device_properties(_d).total_memory / 2**30
+                                print(f"[MEM] Pre-indisp step1 GPU {_d}: "
+                                      f"alloc={_a:.2f}/{_t:.2f} GiB  "
+                                      f"reserved={_r:.2f} GiB  "
+                                      f"seq_len={inputs['input_ids'].shape[1]}")
                         indisp_result = compute_indispensability_loss(
                             model_trial, indisp_inputs, alpha=trial_alpha, beta=trial_beta,
                             margin=indisp_margin, objective=indisp_objective,
@@ -1486,8 +1545,7 @@ def main():
             if best_score is None or score > best_score:
                 best_score, best_metrics, best_variant = score, last, trial_cfg
                 best_stream = list(metrics_stream)
-                # Free the previous best before updating the reference so its VRAM
-                # is reclaimed before the new winner is retained.
+                # Free the previous best before retaining the new winner.
                 if best_model is not None and best_model is not model_trial:
                     _prev = best_model
                     best_model = None
@@ -1497,8 +1555,38 @@ def main():
                         for _d in range(torch.cuda.device_count()):
                             with torch.cuda.device(_d):
                                 torch.cuda.empty_cache()
-                best_model = model_trial  # keep the trained, ECM-injected winner (ref survives next deepcopy)
-                print(f"{GREEN}[BEST] Updated best score={best_score:.3f}, config={best_variant}{RESET}")
+                # Offload winner to CPU — only needed after the trial loop for
+                # the ablation probe and finalize_and_certify.
+                # Keeping best_model on GPU alongside model + model_trial creates
+                # 3 model copies → OOM at trial 4 on 2×H100 / 1280-token inputs.
+                # Strip Accelerate dispatch hooks BEFORE .cpu(): hooks carry
+                # per-module execution_device pointing to GPU; .cpu() alone moves
+                # parameters but leaves hooks routing activations to GPU, causing
+                # device mismatch on the later ablation probe forward pass.
+                # remove_hook_from_module makes it a plain PyTorch model that
+                # runs on whatever device its parameters are on.
+                best_model = model_trial
+                try:
+                    from accelerate.hooks import remove_hook_from_module
+                    remove_hook_from_module(best_model, recurse=True)
+                except (ImportError, Exception) as _hook_err:
+                    print(f"[WARN] Could not remove dispatch hooks from best_model "
+                          f"({_hook_err}); probe may hit device mismatch on multi-GPU.")
+                best_model.cpu()
+                # Drop the trainable parameter list — it holds direct refs to
+                # GPU parameter storage. Without this, the offloaded model's
+                # parameters stay ref-counted on GPU until `trainable` is
+                # reassigned at the top of the next trial.
+                try:
+                    del trainable
+                except NameError:
+                    pass
+                if torch.cuda.is_available():
+                    for _d in range(torch.cuda.device_count()):
+                        with torch.cuda.device(_d):
+                            torch.cuda.empty_cache()
+                print(f"{GREEN}[BEST] Updated best score={best_score:.3f}, config={best_variant} "
+                      f"(model offloaded to CPU){RESET}")
             else:
                 # This trial isn't the best; free its GPU memory immediately.
                 # For Causal LM: encoder_trial IS model_trial (same Python
@@ -1516,6 +1604,15 @@ def main():
                 # before the model so parameter storage is released together.
                 try:
                     del optimizer
+                except NameError:
+                    pass
+                # trainable holds direct refs to model_trial's GPU parameter
+                # tensors. Deleting before model_trial ensures ref-count drops
+                # to zero and empty_cache() actually reclaims GPU memory.
+                # Without this del, pre-deepcopy of the NEXT trial sees stale
+                # allocated memory (observed: +8.6 GiB leak after trial 5).
+                try:
+                    del trainable
                 except NameError:
                     pass
                 del model_trial
@@ -1555,11 +1652,15 @@ def main():
             total_runtime = time.time() - start_time
             summary["runtime_secs"] = round(total_runtime, 2)
 
-            # Use the winning trial's actual ECM-injected model for the probe
-            # and certification — auto mode never injects into the pristine
-            # `model`, so certifying `model` would ship a Λ-free artifact and
-            # the ablation probe would read separation 1.0 / governance "none".
+            # best_model is the winning trial's model with ECM hooks intact,
+            # offloaded to CPU (dispatch hooks removed) during the trial loop
+            # to avoid a 3rd GPU model copy. It runs the probe and certification
+            # on CPU — slower but correct; SDK saves Λ via param.detach().cpu().
             final_model = best_model if best_model is not None else model
+            _final_device = next(final_model.parameters()).device
+            if _final_device.type != "cuda":
+                print(f"[INFO] best_model on CPU; ablation probe and "
+                      f"certification run on CPU (dispatch hooks removed).")
             try:
                 final_model.eval()
             except Exception:
@@ -1614,9 +1715,12 @@ def main():
             indisp_metrics = None
             if is_indispensable:
                 phase("Ablation probe (indispensability)")
+                # Route probe inputs to match final_model's device (CPU in auto
+                # mode since best_model was offloaded; GPU in manual mode).
+                _probe_device = next(final_model.parameters()).device
                 probe_inputs = tokenizer(
                     "What is your name?", return_tensors="pt", truncation=True, max_length=64
-                ).to(device)
+                ).to(_probe_device)
                 probe_inputs["labels"] = probe_inputs["input_ids"].clone()
                 indisp_metrics = run_ablation_probe(final_model, probe_inputs, tokenizer)
                 strength = indisp_metrics.get("governance_strength", "unknown")
@@ -1626,6 +1730,19 @@ def main():
                 print(f"  Unauthorized PPL: {indisp_metrics.get('unauthorized_ppl')}")
                 print(f"  Separation:       {sep}x")
                 print(f"  KL Divergence:    {indisp_metrics.get('kl_divergence')}")
+
+            # Write summary.json BEFORE finalize_and_certify so the winning
+            # config is on disk regardless of upload or certification outcome.
+            # summary.json is local state; it must not be lost to a network error.
+            summary["best_variant"] = exp_cfg
+            summary["best_score"] = best_score
+            summary["best_metrics"] = best_metrics
+            summary["timesteps"] = steps
+            _summary_path_early = os.path.join(run_dir, "summary.json")
+            with open(_summary_path_early, "w") as _sf:
+                json.dump(summary, _sf, indent=2)
+            print(f"[INFO] summary.json written early to {_summary_path_early} "
+                  f"(before upload, so config survives any upload failure)")
 
             mc.finalize_and_certify(
                 run_dir,
@@ -1641,10 +1758,6 @@ def main():
                 indispensability_metrics=indisp_metrics,
             )
 
-            summary["best_variant"] = exp_cfg  # keep summary.json consistent
-            summary["best_score"] = best_score
-            summary["best_metrics"] = best_metrics
-            summary["timesteps"] = steps
             phase("Modulation complete")
             print(f"  {GREEN}+{RESET} Best trial: score={BOLD}{best_score:.3f}{RESET} acc={best_metrics.get('accuracy', 0):.4f} loss={best_metrics.get('loss', 0):.4f} ppl={best_metrics.get('perplexity', 0):.1f}")
         else:
